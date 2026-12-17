@@ -1,0 +1,23 @@
+# Build outputs
+/dist/
+/dist-sc/
+/release/
+/publish/
+bin/
+obj/
+
+# Compiled binaries — grab them from GitHub Releases, or build from source
+*.exe
+*.dll
+*.pdb
+*.lib
+*.obj
+
+# Local rules file (user-specific) — sample lives in examples/netpick.ini
+/netpick.ini
+
+# IDE / editor
+.vs/
+.vscode/
+*.user
+*.suo

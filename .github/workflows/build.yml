@@ -1,0 +1,105 @@
+name: Build
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  ZIG_VERSION: 0.17.1
+  ZIG_SHA256: b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        shell: pwsh
+        run: |
+          $url = "https://ziglang.org/download/$env:ZIG_VERSION/zig-x86_64-windows-$env:ZIG_VERSION.zip"
+          $zip = Join-Path $env:RUNNER_TEMP 'zig.zip'
+          Write-Host "Downloading $url"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:ZIG_SHA256) {
+            throw "Zig archive sha256 mismatch: got $hash, expected $env:ZIG_SHA256"
+          }
+          $dest = Join-Path $env:RUNNER_TEMP 'zig'
+          Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force
+          $zig = Get-ChildItem -LiteralPath $dest -Recurse -Filter 'zig.exe' | Select-Object -First 1
+          if (-not $zig) { throw 'zig.exe not found in archive' }
+          "ZIG=$($zig.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $zig.FullName version
+
+      - name: Build (engine, hook DLLs, probes, GUI)
+        shell: pwsh
+        run: ./scripts/build.ps1 -ZigPath $env:ZIG -OutDir dist
+
+      - name: Package release zip
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $ver = "${{ github.ref_name }}".TrimStart('v')
+          } else {
+            $ver = "0.0.0-dev"
+          }
+          ./scripts/package.ps1 -DistDir dist -Version $ver -OutDir release
+
+      - name: Build self-contained GUI (no .NET needed on target)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          dotnet publish ui -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o dist-sc --nologo
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish (self-contained) failed" }
+
+      - name: Package self-contained GUI
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart('v')
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          $out = "release/NetPickUI-$ver-win64-selfcontained.zip"
+          if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }
+          Copy-Item README.md dist-sc/README.md -Force
+          Copy-Item LICENSE dist-sc/LICENSE -Force
+          Compress-Archive -Path dist-sc/NetPickUI.exe, dist-sc/README.md, dist-sc/LICENSE `
+            -DestinationPath $out -CompressionLevel Optimal
+          $mb = [math]::Round((Get-Item -LiteralPath $out).Length / 1MB, 2)
+          Write-Host "[package] $out ($mb MB)"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetPick-win64
+          path: dist/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v')
+          $zip = "release/NetPick-$ver-win64.zip"
+          $sc = "release/NetPickUI-$ver-win64-selfcontained.zip"
+          if (-not (Test-Path -LiteralPath $zip)) { throw "Missing $zip" }
+          if (-not (Test-Path -LiteralPath $sc)) { throw "Missing $sc" }
+          gh release create $tag $zip $sc --title "NetPick $tag" --notes-file CHANGELOG.md --verify-tag
